@@ -208,7 +208,10 @@
     learned: null,
     kcmcStyle: 'dash',
     needReload: false,
-    capHint: {},           // kch_id -> jxbrl，用于省掉重复展开
+    capHint: {},           // jxb_id -> jxbrl，按教学班缓存容量（同一课程各教学班不同）
+    fullJxb: new Set(),    // 服务端回过「已满」的教学班，本轮不再试
+    paramBad: false,       // 本轮提交参数被判非法
+    paramBadTicks: 0,      // 连续几轮参数非法（用于自动止损）
     done: new Set(),
   };
 
@@ -448,9 +451,11 @@
     let items = j.tmpList || j.list || [];
     if (!Array.isArray(items)) items = [];
 
-    // 截断检测：请求 1000 条却只回来 ≤10 条（= 前端默认页大小），
-    // 说明服务端限流/不认 jspage，退化为「每页 10 条逐页翻」并去重合并
-    const suspicious = (items.length === 0 || items.length <= PAGE_STEP) && LIST_PAGE_SIZE > PAGE_STEP;
+    // 截断检测：请求 1000 条却正好只回来 10 条（= 实测的默认页大小 xkmcjzxskcs=10），
+    // 这是「服务端不认 jspage、按自己的页大小截断」的特征，退化为每页 10 条逐页翻并去重合并。
+    // 注意只在「正好等于 PAGE_STEP」时触发：少于 10 条说明该类别本来就没那么多课，
+    // 再用 ≤ 判断会导致每轮多打一次无意义的翻页请求（实测过）。
+    const suspicious = items.length === PAGE_STEP && LIST_PAGE_SIZE > PAGE_STEP;
     if (PAGE_FALLBACK && suspicious) {
       const acc = items.slice();
       const seen = {};
@@ -492,11 +497,40 @@
     return { items: arr };
   }
 
-  // kcmc 拼成 "(课程号)课程名 - X.X 学分"
-  function buildKcmc(c) {
-    const xfRaw = (c.xf !== undefined && c.xf !== null && String(c.xf).trim() !== '') ? String(c.xf).trim() : (c.jxbxf || '');
-    let s = '(' + String(c.kch_id || '') + ')' + String(c.kcmc || '');
-    if (S.kcmcStyle === 'dash' && xfRaw !== '') s += ' - ' + xfRaw + ' 学分';
+  // 教学班余量（负数/未知一律当 0）
+  function jxbRoom(it) {
+    const cap = parseInt(it.jxbrl, 10), cur = parseInt(it.yxzrs, 10);
+    if (isNaN(cap) || isNaN(cur)) return 0;
+    return cap - cur;
+  }
+
+  // 从教学班列表里挑出「还能进」的，余量大的排前面
+  // 容量未知的排在后面（值得试，但不如确定有余量的优先）
+  function pickJxbToTry(items) {
+    const alive = items.filter(it => {
+      const jid = String(it.jxb_id || '');
+      if (jid && S.fullJxb.has(jid)) return false;
+      const cap = parseInt(it.jxbrl, 10), cur = parseInt(it.yxzrs, 10);
+      if (isNaN(cap) || isNaN(cur)) return true;
+      return cur < cap;
+    });
+    alive.sort((a, b) => jxbRoom(b) - jxbRoom(a));
+    return alive;
+  }
+
+  // kcmc 的格式各版本不一致：课程号可能用 kch_id(哈希) 也可能用 kch(人读码)，
+  // 学分后缀时有时无。按 style 分别拼，不同候选换风格，覆盖面更广。
+  //   dash  : (kch_id)课程名 - 2.0 学分   ← 公开协议文档里实测到的格式
+  //   plain : (kch)课程名                 ← 老版本 / 只做存在性校验的版本
+  function buildKcmc(c, style) {
+    style = style || S.kcmcStyle || 'dash';
+    const xfRaw = (c.xf !== undefined && c.xf !== null && String(c.xf).trim() !== '')
+      ? String(c.xf).trim() : String(c.jxbxf || '');
+    const code = (style === 'plain')
+      ? String(c.kch || c.kch_id || '')
+      : String(c.kch_id || c.kch || '');
+    let s = '(' + code + ')' + String(c.kcmc || '');
+    if (style !== 'plain' && xfRaw !== '') s += ' - ' + xfRaw + ' 学分';
     return s;
   }
 
@@ -505,6 +539,7 @@
   // 作为首选模板；抓包学到的真实提交模板排第二；最小必需集排最后（部分版本后端不做二次校验）。
   function buildSubmitCandidates(ctx, tab, course, doJxbId) {
     const kcmc = buildKcmc(course);
+    const kcmcPlain = buildKcmc(course, 'plain');
     const kchId = course.kch_id || '';
     const out = [];
 
@@ -527,11 +562,11 @@
       out.push({ name: '抓包模板', body: b });
     }
 
-    // C. 最小必需集
+    // C. 最小必需集（kcmc 换 plain 风格，多覆盖一种校验口径）
     out.push({
       name: '最小必需集',
       body: {
-        jxb_ids: doJxbId, kch_id: kchId, kcmc: kcmc,
+        jxb_ids: doJxbId, kch_id: kchId, kcmc: kcmcPlain,
         xkkz_id: tab.xkkz_id || '', kklxdm: tab.kklxdm || '',
         njdm_id: ctx.hidden.njdm_id || '', zyh_id: ctx.hidden.zyh_id || '',
         xkxnm: ctx.hidden.xkxnm || '', xkxqm: ctx.hidden.xkxqm || '',
@@ -579,7 +614,11 @@
         }
       }
     }
-    return { ok: false, msg: lastMsg || '全部候选组合均失败', trace: trace, reload: /刷新网页/.test(lastMsg) };
+    return {
+      ok: false, msg: lastMsg || '全部候选组合均失败', trace: trace,
+      reload: /刷新网页/.test(lastMsg),
+      paramBad: /非法操作|校验/.test(lastMsg),
+    };
   }
 
   // ---- 目标 ----
@@ -615,6 +654,7 @@
   async function oneTick() {
     if (S.stop) return;
     S.attempts++;
+    S.paramBad = false;
 
     try {
       if (!S.ctx || S.needReload) {
@@ -649,49 +689,76 @@
 
       const hits = r.items.filter(c => matchTarget(c, targets));
       if (!hits.length) continue;
-      matched += hits.length;
 
-      for (const c of hits) {
+      // ---- 按课程分组：同一门课的多个教学班只展开一次 ----
+      // （实测列表里同一 kch_id 会有多个教学班行，逐行处理会把提交请求打多遍）
+      const groups = [], byKey = {};
+      hits.forEach(c => {
+        const gk = String(c.kch_id || c.kch || c.kcmc || '');
+        if (!byKey[gk]) { byKey[gk] = { key: gk, first: c, rows: [] }; groups.push(byKey[gk]); }
+        byKey[gk].rows.push(c);
+      });
+
+      for (const g of groups) {
         if (S.stop) return;
-        const key = String(c.kch_id || c.kch) + '|' + (tab.kklxdm || '');
-        if (S.done.has(key)) continue;
+        matched++;
+        const doneKey = g.key + '|' + (tab.kklxdm || '');
+        if (S.done.has(doneKey)) continue;
 
-        // 省请求：已知容量且已选人数已达上限 → 不展开，直接跳过
-        const knownCap = S.capHint[c.kch_id] || 0;
-        const curList = parseInt(c.yxzrs, 10);
-        if (knownCap > 0 && !isNaN(curList) && curList >= knownCap) { fullCnt++; continue; }
+        // 省请求：这门课在列表里能看到的每个教学班都已满 → 不展开
+        const knownFull = g.rows.every(c => {
+          const jid = String(c.jxb_id || '');
+          if (jid && S.fullJxb.has(jid)) return true;
+          const cap = S.capHint[jid] || 0;
+          const cur = parseInt(c.yxzrs, 10);
+          return cap > 0 && !isNaN(cur) && cur >= cap;
+        });
+        if (knownFull) { fullCnt++; continue; }
 
-        // 列表里没有 jxbrl，容量只能从「展开教学班」拿
-        const ex = await expandJxb(S.ctx, tab, c);
-        if (ex.err) { log('⚠️ 展开教学班失败：' + c.kcmc + ' → ' + ex.err, 'red'); continue; }
+        // 列表里没有 jxbrl，容量只能从「展开教学班」拿（一次拿到该课全部教学班）
+        const ex = await expandJxb(S.ctx, tab, g.first);
+        if (ex.err) { log('⚠️ 展开教学班失败：' + g.first.kcmc + ' → ' + ex.err, 'red'); continue; }
 
-        let it = ex.items[0];
-        if (c.jxb_id) {
-          const hit = ex.items.find(x => String(x.jxb_id) === String(c.jxb_id));
-          if (hit) it = hit;
+        // 容量按教学班缓存（同一门课各教学班容量不同，不能按 kch_id 存）
+        ex.items.forEach(it => {
+          const cap = parseInt(it.jxbrl, 10);
+          if (!isNaN(cap)) S.capHint[String(it.jxb_id || '')] = cap;
+        });
+
+        const pool = pickJxbToTry(ex.items);
+        if (!pool.length) {
+          fullCnt++;
+          const it0 = ex.items[0];
+          log('⏳ ' + g.first.kcmc + ' 教学班全满（' + it0.yxzrs + '/' + it0.jxbrl + '），继续盯', '#e6a23c');
+          continue;
         }
 
-        const cap = parseInt(it.jxbrl, 10);
-        const cur = parseInt(it.yxzrs, 10);
-        if (!isNaN(cap)) S.capHint[c.kch_id] = cap;
+        // 同一轮内最多试 3 个教学班，避免对服务端连打
+        let tried = 0;
+        for (const it of pool) {
+          if (S.stop || tried >= 3) break;
+          tried++;
+          const doJxbId = it.do_jxb_id || it.jxb_id;
+          const cap = parseInt(it.jxbrl, 10), cur = parseInt(it.yxzrs, 10);
+          const roomTxt = (isNaN(cap) || isNaN(cur)) ? '余量未知' : (cur + '/' + cap);
+          const teacher = it.jsxx ? String(it.jsxx).split('/').slice(1).join(' ') : '';
+          log('🎯 有余量：' + g.first.kcmc + '（' + roomTxt + '）' + (teacher ? ' ' + teacher : '') + '，抢！', 'green');
 
-        if (!isNaN(cap) && !isNaN(cur) && cur >= cap) { fullCnt++; continue; }
+          const res = await submitCourse(S.ctx, tab, g.first, doJxbId);
+          if (res.ok) {
+            S.success++;
+            S.paramBadTicks = 0;
+            S.done.add(doneKey);
+            log('✅ 选课成功：' + g.first.kcmc, 'green');
+            beep();
+            notify('选课成功', g.first.kcmc + ' 已选上！');
+            break;
+          }
 
-        const roomTxt = (isNaN(cap) || isNaN(cur)) ? '余量未知' : (cur + '/' + cap);
-        const teacher = it.jsxx ? String(it.jsxx).split('/').slice(1).join(' ') : '';
-        log('🎯 有余量：' + c.kcmc + '（' + roomTxt + '）' + (teacher ? ' ' + teacher : '') + '，抢！', 'green');
-
-        const doJxbId = it.do_jxb_id || it.jxb_id || c.jxb_id;
-        const res = await submitCourse(S.ctx, tab, c, doJxbId);
-        if (res.ok) {
-          S.success++;
-          S.done.add(key);
-          log('✅ 选课成功：' + c.kcmc, 'green');
-          beep();
-          notify('选课成功', c.kcmc + ' 已选上！');
-        } else {
           S.fail++;
-          log('❌ 选课失败：' + c.kcmc + ' → ' + res.msg, 'red');
+          log('❌ 选课失败：' + g.first.kcmc + (it.jxbmc ? '（' + it.jxbmc + '）' : '') + ' → ' + res.msg, 'red');
+          // 服务端说满了 → 这个教学班别再试，换下一个
+          if (/已满|上限|超过/.test(res.msg)) S.fullJxb.add(String(it.jxb_id || ''));
           if (res.trace && res.trace.length > 1) {
             log('   ↳ 试过的组合：', '#e6a23c');
             res.trace.forEach(t => log('      · ' + t, '#8a8a8a'));
@@ -700,6 +767,18 @@
             log('   ↳ 参数校验没过：去手动选一门课（选完可退），再点「抓包学习」照抄真实参数', '#e6a23c');
           }
           if (res.reload) S.needReload = true;
+          // 参数被判非法 → 换教学班、换课程都没用（错的是参数本身），立即跳出
+          if (res.paramBad) { S.paramBad = true; break; }
+        }
+
+        if (S.paramBad) {
+          S.paramBadTicks++;
+          log('🛑 提交参数被服务端判为非法，本轮不再尝试其它课程', 'red');
+          if (S.paramBadTicks >= 3) {
+            log('🛑 连续 3 轮被判非法 → 已自动停止。请手动选一门课（选完可退）再点「抓包学习」', 'red');
+            stop();
+          }
+          return;
         }
       }
     }
@@ -967,7 +1046,7 @@
         #shu-tip{font-size:11px;color:#b45309;background:#fffaf0;border:1px solid #fde3b0;
           border-radius:6px;padding:5px 7px;margin-top:6px;line-height:1.5;}
       </style>
-      <div class="hd">🎓 SHU 选课助手<span class="ver">v9.0 · v2.2.0</span><span id="shu-mini">收起</span></div>
+      <div class="hd">🎓 SHU 选课助手<span class="ver">v2.4.0 · 正方 v9</span><span id="shu-mini">收起</span></div>
       <div class="bd" id="shu-body">
         <div class="row"><span class="lbl">状态</span><span id="shu-status" style="font-weight:600;color:#c0392b">未运行</span></div>
         <div class="row shu-stats">尝试 <b id="shu-attempts">0</b> · 成功 <b id="shu-success">0</b> · 失败 <b id="shu-fail">0</b></div>
@@ -1069,7 +1148,7 @@
     buildUI();
     restoreLearned();
 
-    log('v2.2.0 已加载（SHU 实测协议）');
+    log('v2.4.0 已加载（按 2026-12-01 真实抓包对齐）');
     if (!(S.learned && S.learned.submit)) {
       log('⚠️ 还没有提交模板：请手动选一门课（可退），再点「抓包学习」', '#e6a23c');
     }
