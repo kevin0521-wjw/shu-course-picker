@@ -250,6 +250,32 @@ const hasLog = (r, re) => r.logs.some(l => re.test(l));
       r.logs.filter(l => /选课成功/.test(l)).join(' | '));
   }
 
+  console.log('\n===== 场景 12：诊断按钮（用户上手第一件事）=====');
+  {
+    const r = await run({ wait: 0, targets: '' });   // 只加载，不启动轮询
+    // run() 里空目标不会启动轮询，这里直接点诊断
+    const btn = r.win.document.querySelector('#shu-diag');
+    check('面板上存在诊断按钮', !!btn);
+    if (btn) {
+      btn.click();
+      await sleep(600);
+      const diag = r.win.__SHU_DIAG;
+      check('诊断产出报告对象', !!diag, JSON.stringify(diag || {}).slice(0, 120));
+      if (diag) {
+        check('首页字段解析入报告', diag.index && diag.index.hiddenCount > 50 && diag.index.iskxk === '1',
+          JSON.stringify(diag.index || {}).slice(0, 150));
+        check('学期字段入报告', diag.index && diag.index.xkxnm === '2026' && diag.index.xkxqm === '16',
+          JSON.stringify(diag.index || {}));
+        check('列表结果入报告且非空', diag.list && diag.list.count > 0, JSON.stringify(diag.list || {}).slice(0, 120));
+        check('展开结果入报告（含容量 jxbrl）', diag.expand && diag.expand.jxbrl === '70',
+          JSON.stringify(diag.expand || {}).slice(0, 120));
+      }
+      const logs = Array.from(r.win.document.querySelectorAll('#shu-log div')).map(d => d.textContent);
+      check('诊断结束后按钮恢复可用', !btn.disabled);
+      check('日志没有抛异常', !logs.some(l => /诊断失败/.test(l)), logs.filter(l => /诊断/.test(l)).join(' | '));
+    }
+  }
+
   console.log('\n---------------------------------------------');
   console.log('通过 ' + PASS + ' 项，失败 ' + FAIL + ' 项');
   if (FAIL) { console.log('失败项：'); fails.forEach(f => console.log('  - ' + f)); }
